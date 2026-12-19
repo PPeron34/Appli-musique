@@ -26,6 +26,7 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.addCallback
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -38,6 +39,7 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.tabs.TabLayout
@@ -46,7 +48,7 @@ import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
-    private enum class Mode { LIB, PLAYLISTS, DETAIL, PICK }
+    private enum class Mode { LIB, DRIVE, PLAYLISTS, DETAIL, PICK }
 
     private sealed class Row {
         data class T(val track: Track, val pos: Int, val ctx: Mode) : Row()
@@ -58,7 +60,14 @@ class MainActivity : AppCompatActivity() {
     private var imports = mutableListOf<Track>()
     private var hidden = mutableSetOf<String>()
     private var playlists = mutableListOf<Playlist>()
-    private var tracks = listOf<Track>()
+    private var tracks = listOf<Track>()      // morceaux du téléphone
+    private var driveTracks = listOf<Track>() // morceaux de Google Drive
+    private var driveFiles = listOf<Drive.DFile>()
+    private var durs = mutableMapOf<String, Long>()
+    private var driveLoading = false
+    private var needReconnect = false
+    private var driveError: String? = null
+    private var downloading = 0
     private var trackMap = mapOf<String, Track>()
     private var mode = Mode.LIB
     private var openId: String? = null
@@ -106,6 +115,21 @@ class MainActivity : AppCompatActivity() {
             if (uris.isNotEmpty()) importUris(uris)
         }
 
+    private val authLauncher =
+        registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { r ->
+            try {
+                val data = r.data ?: throw IllegalStateException("annulé")
+                val res = Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(data)
+                Drive.setToken(res.accessToken)
+                store.driveConnected = true
+                needReconnect = false
+                refreshDrive()
+            } catch (e: Exception) {
+                toast("Connexion à Google annulée")
+                render()
+            }
+        }
+
     private fun audioPerm() =
         if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO
         else Manifest.permission.READ_EXTERNAL_STORAGE
@@ -120,6 +144,9 @@ class MainActivity : AppCompatActivity() {
         imports = store.loadImports()
         hidden = store.loadHidden()
         playlists = store.loadPlaylists()
+        durs = store.loadDurs()
+        driveFiles = store.loadDrive()
+        buildDriveTracks()
 
         tabs = findViewById(R.id.tabs)
         search = findViewById(R.id.search)
@@ -148,11 +175,16 @@ class MainActivity : AppCompatActivity() {
         list.layoutManager = LinearLayoutManager(this)
         list.adapter = adapter
 
-        tabs.addTab(tabs.newTab().setText("Morceaux"))
+        tabs.addTab(tabs.newTab().setText("Téléphone"))
+        tabs.addTab(tabs.newTab().setText("Drive"))
         tabs.addTab(tabs.newTab().setText("Playlists"))
         tabs.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
             override fun onTabSelected(tab: TabLayout.Tab) {
-                mode = if (tab.position == 0) Mode.LIB else Mode.PLAYLISTS
+                mode = when (tab.position) {
+                    0 -> Mode.LIB
+                    1 -> Mode.DRIVE
+                    else -> Mode.PLAYLISTS
+                }
                 openId = null
                 render()
             }
@@ -178,7 +210,17 @@ class MainActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.renameBtn).setOnClickListener { renameDialog() }
         findViewById<MaterialButton>(R.id.deletePlBtn).setOnClickListener { deletePlaylistDialog() }
         info.setOnClickListener {
-            if (mode == Mode.LIB && hidden.isNotEmpty()) restoreHiddenDialog()
+            when {
+                mode == Mode.LIB && hidden.isNotEmpty() -> restoreHiddenDialog()
+                mode == Mode.DRIVE && needReconnect -> connectDrive(true)
+                mode == Mode.DRIVE && store.driveConnected -> refreshDrive()
+            }
+        }
+        findViewById<MaterialButton>(R.id.offlineBtn).setOnClickListener {
+            val pl = currentPl() ?: return@setOnClickListener
+            val todo = resolve(pl).filter { it.drive && !isOffline(it) }
+            if (todo.isEmpty()) toast("Tout est déjà disponible hors ligne")
+            else downloadTracks(todo)
         }
 
         findViewById<ImageButton>(R.id.bPrev).setOnClickListener { controller?.seekToPrevious() }
@@ -218,6 +260,7 @@ class MainActivity : AppCompatActivity() {
         permLauncher.launch(perms.toTypedArray())
 
         rebuild()
+        if (store.driveConnected) connectDrive(false)
     }
 
     override fun onStart() {
@@ -362,14 +405,120 @@ class MainActivity : AppCompatActivity() {
             .filter { it.id !in hidden }
             .distinctBy { it.id }
             .sortedBy { it.title.lowercase() }
-        trackMap = tracks.associateBy { it.id }
+        trackMap = (tracks + driveTracks).associateBy { it.id }
         render()
     }
 
     private fun lib(): List<Track> {
+        val src = when (mode) {
+            Mode.DRIVE -> driveTracks
+            Mode.PICK -> (tracks + driveTracks).sortedBy { it.title.lowercase() }
+            else -> tracks
+        }
         val q = query.trim().lowercase()
-        return if (q.isEmpty()) tracks
-        else tracks.filter { (it.title + " " + it.artist).lowercase().contains(q) }
+        return if (q.isEmpty()) src
+        else src.filter { (it.title + " " + it.artist).lowercase().contains(q) }
+    }
+
+    // ---------------------------------------------------------------- Google Drive
+
+    private fun buildDriveTracks() {
+        driveTracks = driveFiles.map { f ->
+            val (a, t) = parseName(f.name)
+            val id = "gd:${f.id}"
+            Track(id, Uri.parse(Drive.mediaUrl(f.id)), t, a, durs[id] ?: 0L, imported = false, drive = true)
+        }.sortedBy { it.title.lowercase() }
+    }
+
+    private fun connectDrive(interactive: Boolean) {
+        Identity.getAuthorizationClient(this).authorize(Drive.request())
+            .addOnSuccessListener { res ->
+                if (res.hasResolution()) {
+                    val pi = res.pendingIntent
+                    if (interactive && pi != null) {
+                        authLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+                    } else {
+                        needReconnect = true
+                        render()
+                    }
+                } else {
+                    Drive.setToken(res.accessToken)
+                    store.driveConnected = true
+                    needReconnect = false
+                    refreshDrive()
+                }
+            }
+            .addOnFailureListener { e ->
+                if (interactive) toast("Connexion Google impossible : ${e.message}")
+                needReconnect = store.driveConnected
+                render()
+            }
+    }
+
+    private fun refreshDrive() {
+        if (driveLoading) return
+        driveLoading = true
+        driveError = null
+        render()
+        io.execute {
+            try {
+                val files = try {
+                    Drive.listAudio(Drive.tokenBlocking(this) ?: throw Drive.AuthException())
+                } catch (e: Drive.AuthException) {
+                    // jeton périmé : on en redemande un, une seule fois
+                    Drive.listAudio(Drive.tokenBlocking(this) ?: throw Drive.AuthException())
+                }
+                main.post {
+                    driveFiles = files
+                    store.saveDrive(files)
+                    buildDriveTracks()
+                    driveLoading = false
+                    needReconnect = false
+                    rebuild()
+                }
+            } catch (e: Drive.AuthException) {
+                main.post { driveLoading = false; needReconnect = true; render() }
+            } catch (e: Exception) {
+                main.post {
+                    driveLoading = false
+                    driveError = "Impossible de charger ton Drive. Vérifie ta connexion internet."
+                    render()
+                }
+            }
+        }
+    }
+
+    private fun isOffline(t: Track) = t.drive && Drive.offlineFile(this, t.id).exists()
+
+    private fun downloadTracks(list: List<Track>) {
+        downloading += list.size
+        toast(if (list.size == 1) "Téléchargement…" else "Téléchargement de ${list.size} morceaux…")
+        render()
+        io.execute {
+            var ok = 0
+            var authFail = false
+            for (t in list) {
+                try {
+                    val tok = Drive.tokenBlocking(this) ?: throw Drive.AuthException()
+                    Drive.download(this, t.id, tok)
+                    ok++
+                } catch (e: Drive.AuthException) {
+                    authFail = true
+                } catch (e: Exception) { }
+                main.post { downloading--; render() }
+            }
+            main.post {
+                if (authFail) { needReconnect = true; toast("Reconnecte-toi à Google Drive pour télécharger") }
+                else toast(if (ok == list.size) "Disponible hors ligne ✓" else "$ok / ${list.size} morceaux téléchargés")
+                render()
+            }
+        }
+    }
+
+    private fun removeOffline(t: Track) {
+        Drive.offlineFile(this, t.id).delete()
+        toast("Retiré du téléphone (toujours sur Drive)")
+        render()
     }
 
     private fun currentPl() = playlists.find { it.id == openId }
@@ -379,7 +528,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun render() {
         if (!::tabs.isInitialized) return
-        search.isVisible = mode == Mode.LIB || mode == Mode.PICK
+        search.isVisible = mode == Mode.LIB || mode == Mode.PICK || mode == Mode.DRIVE
         plBar.isVisible = mode == Mode.PLAYLISTS
         detailBar.isVisible = mode == Mode.DETAIL || mode == Mode.PICK
         val pl = currentPl()
@@ -407,6 +556,31 @@ class MainActivity : AppCompatActivity() {
                     if (!scanning) emptyAction = "Importer des fichiers" to { pickFiles() }
                 } else if (l.isEmpty()) emptyMsg = "Aucun résultat."
             }
+            Mode.DRIVE -> {
+                val l = lib()
+                rows = l.mapIndexed { i, t -> Row.T(t, i, Mode.DRIVE) }
+                val off = driveTracks.count { isOffline(it) }
+                info.text = when {
+                    !store.driveConnected -> ""
+                    needReconnect -> "⚠ Google demande de te reconnecter : touche ici"
+                    driveLoading -> "Chargement de ton Drive…"
+                    downloading > 0 -> "Téléchargement… encore $downloading"
+                    else -> "${plural(driveTracks.size, "morceau", "morceaux")} · $off hors ligne · touche pour actualiser"
+                }
+                if (!store.driveConnected) {
+                    emptyMsg = "Écoute la musique rangée dans ton Google Drive, sans qu'elle prenne de place sur ton téléphone."
+                    emptyAction = "Se connecter à Google Drive" to { connectDrive(true) }
+                } else if (driveTracks.isEmpty()) {
+                    emptyMsg = when {
+                        driveLoading -> "Chargement de ton Drive…"
+                        needReconnect -> "Google demande de te reconnecter."
+                        driveError != null -> driveError!!
+                        else -> "Aucune musique trouvée dans ton Drive.\nAjoute des MP3 dans Google Drive, puis actualise."
+                    }
+                    if (!driveLoading) emptyAction = if (needReconnect) "Se reconnecter" to { connectDrive(true) }
+                                                     else "Actualiser" to { refreshDrive() }
+                } else if (l.isEmpty()) emptyMsg = "Aucun résultat."
+            }
             Mode.PLAYLISTS -> {
                 rows = playlists.map { Row.P(it) }
                 info.text = plural(playlists.size, "playlist", "playlists")
@@ -428,6 +602,8 @@ class MainActivity : AppCompatActivity() {
 
         if (pl != null) plName.text = pl.name
         addTracksBtn.text = if (mode == Mode.PICK) "Terminé" else "Ajouter des morceaux"
+        findViewById<MaterialButton>(R.id.offlineBtn).isVisible =
+            mode == Mode.DETAIL && pl != null && resolve(pl).any { it.drive }
 
         adapter.rows = rows
         adapter.notifyDataSetChanged()
@@ -467,7 +643,12 @@ class MainActivity : AppCompatActivity() {
         val isCur = c?.currentMediaItem?.mediaId == t.id && r.ctx != Mode.PICK
         v.findViewById<TextView>(R.id.num).text = if (isCur && c?.isPlaying == true) "♪" else "${r.pos + 1}"
         v.findViewById<TextView>(R.id.title).text = t.title
-        v.findViewById<TextView>(R.id.artist).text = t.artist.ifBlank { "Artiste inconnu" }
+        val src = when {
+            !t.drive -> ""
+            isOffline(t) -> " · Drive, hors ligne"
+            else -> " · Drive"
+        }
+        v.findViewById<TextView>(R.id.artist).text = t.artist.ifBlank { "Artiste inconnu" } + (if (r.ctx == Mode.DRIVE) "" else src)
         v.findViewById<TextView>(R.id.dur).text = fmt(t.dur)
         if (isCur) v.setBackgroundResource(R.drawable.bg_current) else v.background = null
 
@@ -479,6 +660,17 @@ class MainActivity : AppCompatActivity() {
                 v.setOnClickListener { playFrom(lib(), r.pos) }
                 actions.addView(iconBtn(R.drawable.ic_add, "Ajouter à une playlist") { addToDialog(t) })
                 actions.addView(iconBtn(R.drawable.ic_delete, "Retirer de la bibliothèque") { hideDialog(t) })
+            }
+            Mode.DRIVE -> {
+                v.setOnClickListener { playFrom(lib(), r.pos) }
+                actions.addView(iconBtn(R.drawable.ic_add, "Ajouter à une playlist") { addToDialog(t) })
+                if (isOffline(t)) {
+                    val b = iconBtn(R.drawable.ic_offline, "Disponible hors ligne, toucher pour retirer du téléphone") { removeOffline(t) }
+                    b.imageTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.accent))
+                    actions.addView(b)
+                } else {
+                    actions.addView(iconBtn(R.drawable.ic_download, "Télécharger pour écouter hors ligne") { downloadTracks(listOf(t)) })
+                }
             }
             Mode.DETAIL -> {
                 v.setOnClickListener { pl?.let { playFrom(resolve(it), r.pos) } }
@@ -648,11 +840,13 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------------------------------------------------------- lecture
 
-    private fun toItem(t: Track): MediaItem =
-        MediaItem.Builder()
+    private fun toItem(t: Track): MediaItem {
+        val local = if (t.drive) Drive.offlineFile(this, t.id).takeIf { it.exists() } else null
+        val uri = if (local != null) Uri.fromFile(local) else t.uri
+        return MediaItem.Builder()
             .setMediaId(t.id)
-            .setUri(t.uri)
-            .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(t.uri).build())
+            .setUri(uri)
+            .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(uri).build())
             .setMediaMetadata(
                 MediaMetadata.Builder()
                     .setTitle(t.title)
@@ -661,6 +855,7 @@ class MainActivity : AppCompatActivity() {
                     .build()
             )
             .build()
+    }
 
     private fun playFrom(items: List<Track>, pos: Int) {
         val c = controller ?: return toast("Le lecteur démarre, réessaie dans une seconde")
@@ -682,6 +877,12 @@ class MainActivity : AppCompatActivity() {
     private fun playList(items: List<Track>, start: Int) {
         val c = controller ?: return toast("Le lecteur démarre, réessaie dans une seconde")
         if (items.isEmpty()) return
+        val first = items.getOrNull(start)
+        if (first != null && first.drive && !isOffline(first) && needReconnect) {
+            toast("Reconnecte-toi à Google Drive")
+            connectDrive(true)
+            return
+        }
         c.setMediaItems(items.map { toItem(it) }, start, 0L)
         c.prepare()
         c.play()
@@ -720,6 +921,14 @@ class MainActivity : AppCompatActivity() {
         bRep.imageTintList = ColorStateList.valueOf(
             if (rep != Player.REPEAT_MODE_OFF) ContextCompat.getColor(this, R.color.accent) else Color.WHITE
         )
+        val curId = c?.currentMediaItem?.mediaId
+        val d = c?.duration ?: 0L
+        if (curId != null && curId.startsWith("gd:") && d > 0 && (durs[curId] ?: 0L) == 0L) {
+            durs[curId] = d
+            store.saveDurs(durs)
+            driveTracks = driveTracks.map { if (it.id == curId) it.copy(dur = d) else it }
+            trackMap = (tracks + driveTracks).associateBy { it.id }
+        }
         val key = "${c?.currentMediaItem?.mediaId}|$playing"
         if (key != lastKey) {
             lastKey = key

@@ -11,7 +11,8 @@ data class Track(
     val title: String,
     val artist: String,
     val dur: Long,
-    val imported: Boolean
+    val imported: Boolean,
+    val drive: Boolean = false
 )
 
 data class Playlist(val id: String, var name: String, val tracks: MutableList<String>)
@@ -56,6 +57,37 @@ class Store(ctx: Context) {
             a.put(JSONObject().put("uri", t.id).put("title", t.title).put("artist", t.artist).put("dur", t.dur))
         }
         p.edit().putString("imports", a.toString()).apply()
+    }
+
+    var driveConnected: Boolean
+        get() = p.getBoolean("driveConnected", false)
+        set(v) { p.edit().putBoolean("driveConnected", v).apply() }
+
+    fun loadDrive(): List<Drive.DFile> = try {
+        val a = JSONArray(p.getString("drive", "[]"))
+        List(a.length()) { i ->
+            val o = a.getJSONObject(i)
+            Drive.DFile(o.getString("id"), o.optString("name"), o.optLong("size"))
+        }
+    } catch (e: Exception) {
+        emptyList()
+    }
+
+    fun saveDrive(list: List<Drive.DFile>) {
+        val a = JSONArray()
+        list.forEach { f -> a.put(JSONObject().put("id", f.id).put("name", f.name).put("size", f.size)) }
+        p.edit().putString("drive", a.toString()).apply()
+    }
+
+    fun loadDurs(): MutableMap<String, Long> = try {
+        val o = JSONObject(p.getString("durs", "{}"))
+        o.keys().asSequence().associateWith { o.getLong(it) }.toMutableMap()
+    } catch (e: Exception) {
+        mutableMapOf()
+    }
+
+    fun saveDurs(m: Map<String, Long>) {
+        p.edit().putString("durs", JSONObject(m as Map<*, *>).toString()).apply()
     }
 
     fun loadHidden(): MutableSet<String> = (p.getStringSet("hidden", emptySet()) ?: emptySet()).toMutableSet()
