@@ -68,6 +68,10 @@ class MainActivity : AppCompatActivity() {
     private var needReconnect = false
     private var driveError: String? = null
     private var downloading = 0
+    private var tags = mutableMapOf<String, Pair<String, String>>()  // lus dans les MP3 du Drive
+    private var edits = mutableMapOf<String, Pair<String, String>>() // corrigés à la main
+    private var tagging = 0
+    private val tagIo = Executors.newSingleThreadExecutor()
     private var trackMap = mapOf<String, Track>()
     private var mode = Mode.LIB
     private var openId: String? = null
@@ -145,6 +149,8 @@ class MainActivity : AppCompatActivity() {
         hidden = store.loadHidden()
         playlists = store.loadPlaylists()
         durs = store.loadDurs()
+        tags = store.loadPairs("tags")
+        edits = store.loadPairs("edits")
         driveFiles = store.loadDrive()
         buildDriveTracks()
 
@@ -400,8 +406,14 @@ class MainActivity : AppCompatActivity() {
         return if (parts.size == 2) Pair(parts[0].trim(), parts[1].trim()) else Pair("", base)
     }
 
+    private fun applyEdit(t: Track): Track {
+        val e = edits[t.id] ?: return t
+        return t.copy(title = e.first.ifBlank { t.title }, artist = e.second)
+    }
+
     private fun rebuild() {
-        tracks = (scanned + imports)
+        buildDriveTracks()
+        tracks = (scanned + imports).map { applyEdit(it) }
             .filter { it.id !in hidden }
             .distinctBy { it.id }
             .sortedBy { it.title.lowercase() }
@@ -426,7 +438,10 @@ class MainActivity : AppCompatActivity() {
         driveTracks = driveFiles.map { f ->
             val (a, t) = parseName(f.name)
             val id = "gd:${f.id}"
-            Track(id, Uri.parse(Drive.mediaUrl(f.id)), t, a, durs[id] ?: 0L, imported = false, drive = true)
+            val tg = tags[id]
+            val title = tg?.first?.takeIf { it.isNotBlank() } ?: t
+            val artist = tg?.second?.takeIf { it.isNotBlank() } ?: a
+            applyEdit(Track(id, Uri.parse(Drive.mediaUrl(f.id)), title, artist, durs[id] ?: 0L, imported = false, drive = true))
         }.sortedBy { it.title.lowercase() }
     }
 
@@ -475,6 +490,7 @@ class MainActivity : AppCompatActivity() {
                     driveLoading = false
                     needReconnect = false
                     rebuild()
+                    readDriveTags()
                 }
             } catch (e: Drive.AuthException) {
                 main.post { driveLoading = false; needReconnect = true; render() }
@@ -485,6 +501,51 @@ class MainActivity : AppCompatActivity() {
                     render()
                 }
             }
+        }
+    }
+
+    /** Lit le titre, l'artiste et la durée enregistrés dans les MP3 du Drive (une seule fois par fichier). */
+    private fun readDriveTags() {
+        val todo = driveFiles.filter { tags["gd:${it.id}"] == null }
+        if (todo.isEmpty() || tagging > 0) return
+        tagging = todo.size
+        render()
+        tagIo.execute {
+            var n = 0
+            for (f in todo) {
+                val id = "gd:${f.id}"
+                val tok = Drive.tokenBlocking(this)
+                if (tok == null) break
+                val local = Drive.offlineFile(this, id)
+                val r = MediaMetadataRetriever()
+                var pair = Pair("", "")
+                var d = 0L
+                try {
+                    if (local.exists()) r.setDataSource(local.path)
+                    else r.setDataSource(Drive.mediaUrl(f.id), mapOf("Authorization" to "Bearer $tok"))
+                    pair = Pair(
+                        r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)?.trim() ?: "",
+                        r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)?.trim() ?: ""
+                    )
+                    d = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                } catch (e: Exception) {
+                } finally {
+                    try { r.release() } catch (e: Exception) { }
+                }
+                n++
+                val save = n % 10 == 0 || n == todo.size
+                main.post {
+                    tags[id] = pair
+                    if (d > 0 && (durs[id] ?: 0L) == 0L) durs[id] = d
+                    tagging--
+                    if (save) {
+                        store.savePairs("tags", tags)
+                        store.saveDurs(durs)
+                        rebuild()
+                    }
+                }
+            }
+            main.post { tagging = 0; store.savePairs("tags", tags); store.saveDurs(durs); rebuild() }
         }
     }
 
@@ -565,6 +626,7 @@ class MainActivity : AppCompatActivity() {
                     needReconnect -> "⚠ Google demande de te reconnecter : touche ici"
                     driveLoading -> "Chargement de ton Drive…"
                     downloading > 0 -> "Téléchargement… encore $downloading"
+                    tagging > 0 -> "Lecture des titres et artistes… encore $tagging"
                     else -> "${plural(driveTracks.size, "morceau", "morceaux")} · $off hors ligne · touche pour actualiser"
                 }
                 if (!store.driveConnected) {
@@ -651,6 +713,12 @@ class MainActivity : AppCompatActivity() {
         v.findViewById<TextView>(R.id.artist).text = t.artist.ifBlank { "Artiste inconnu" } + (if (r.ctx == Mode.DRIVE) "" else src)
         v.findViewById<TextView>(R.id.dur).text = fmt(t.dur)
         if (isCur) v.setBackgroundResource(R.drawable.bg_current) else v.background = null
+
+        if (r.ctx != Mode.PICK) {
+            v.setOnLongClickListener { editDialog(t); true }
+        } else {
+            v.setOnLongClickListener(null)
+        }
 
         val actions = v.findViewById<LinearLayout>(R.id.actions)
         actions.removeAllViews()
@@ -772,6 +840,43 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("Annuler", null)
             .show()
         input.requestFocus()
+    }
+
+    private fun editDialog(t: Track) {
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setPadding(dp(24), dp(8), dp(24), 0)
+        val title = EditText(this)
+        title.hint = "Titre"
+        title.setText(t.title)
+        title.isSingleLine = true
+        val artist = EditText(this)
+        artist.hint = "Artiste"
+        artist.setText(t.artist)
+        artist.isSingleLine = true
+        box.addView(TextView(this).apply { text = "Titre" })
+        box.addView(title)
+        box.addView(TextView(this).apply { text = "Artiste"; setPadding(0, dp(12), 0, 0) })
+        box.addView(artist)
+        val b = MaterialAlertDialogBuilder(this)
+            .setTitle("Modifier le morceau")
+            .setView(box)
+            .setPositiveButton("Enregistrer") { _, _ ->
+                val nt = title.text.toString().trim()
+                if (nt.isEmpty()) return@setPositiveButton
+                edits[t.id] = Pair(nt, artist.text.toString().trim())
+                store.savePairs("edits", edits)
+                rebuild()
+            }
+            .setNegativeButton("Annuler", null)
+        if (edits.containsKey(t.id)) {
+            b.setNeutralButton("D'origine") { _, _ ->
+                edits.remove(t.id)
+                store.savePairs("edits", edits)
+                rebuild()
+            }
+        }
+        b.show()
     }
 
     private fun newPlaylistDialog(onCreated: (Playlist) -> Unit) {

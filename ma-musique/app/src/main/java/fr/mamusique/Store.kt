@@ -90,6 +90,23 @@ class Store(ctx: Context) {
         p.edit().putString("durs", JSONObject(m as Map<*, *>).toString()).apply()
     }
 
+    /** Paires (titre, artiste) par morceau : tags lus dans les fichiers, ou corrections à la main. */
+    fun loadPairs(key: String): MutableMap<String, Pair<String, String>> = try {
+        val o = JSONObject(p.getString(key, "{}"))
+        o.keys().asSequence().associateWith { k ->
+            val a = o.getJSONArray(k)
+            Pair(a.optString(0), a.optString(1))
+        }.toMutableMap()
+    } catch (e: Exception) {
+        mutableMapOf()
+    }
+
+    fun savePairs(key: String, m: Map<String, Pair<String, String>>) {
+        val o = JSONObject()
+        m.forEach { (k, v) -> o.put(k, JSONArray().put(v.first).put(v.second)) }
+        p.edit().putString(key, o.toString()).apply()
+    }
+
     fun loadHidden(): MutableSet<String> = (p.getStringSet("hidden", emptySet()) ?: emptySet()).toMutableSet()
 
     fun saveHidden(s: Set<String>) {
