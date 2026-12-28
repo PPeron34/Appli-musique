@@ -44,7 +44,7 @@
         android:layout_marginStart="16dp"
         android:layout_marginTop="8dp"
         android:layout_marginEnd="16dp"
-        android:hint="Rechercher un titre ou un artiste"
+        android:hint="Titre, artiste, album, genre…"
         android:importantForAutofill="no"
         android:inputType="text"
         android:minHeight="48dp"
@@ -122,6 +122,24 @@
                     android:text="Tout lire"
                     app:icon="@drawable/ic_play"
                     xmlns:app="http://schemas.android.com/apk/res-auto" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/shuffleBtn"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="8dp"
+                    android:text="Aléatoire"
+                    app:icon="@drawable/ic_shuffle"
+                    xmlns:app="http://schemas.android.com/apk/res-auto" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/clearQueueBtn"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="8dp"
+                    android:text="Vider la suite" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/addTracksBtn"
@@ -220,18 +238,20 @@
         android:paddingBottom="8dp">
 
         <LinearLayout
+            android:id="@+id/pInfo"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:background="?attr/selectableItemBackground"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
-            <ImageView
-                android:id="@+id/disc"
-                android:layout_width="44dp"
-                android:layout_height="44dp"
+            <com.google.android.material.imageview.ShapeableImageView
+                android:id="@+id/pCover"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
                 android:contentDescription="@null"
-                android:src="@drawable/ic_launcher_fg"
-                android:scaleType="centerCrop" />
+                android:scaleType="centerCrop"
+                android:src="@drawable/cover_placeholder" />
 
             <LinearLayout
                 android:layout_width="0dp"
@@ -261,6 +281,14 @@
                     android:textColor="@color/lilac"
                     android:textSize="14sp" />
             </LinearLayout>
+
+            <ImageButton
+                android:id="@+id/bQueue"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="File d'attente"
+                android:src="@drawable/ic_queue" />
         </LinearLayout>
 
         <LinearLayout

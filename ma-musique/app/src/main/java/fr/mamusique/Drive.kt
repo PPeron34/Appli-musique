@@ -25,7 +25,7 @@ object Drive {
 
     class AuthException : Exception("Autorisation Google nécessaire")
 
-    data class DFile(val id: String, val name: String, val size: Long)
+    data class DFile(val id: String, val name: String, val size: Long, val folder: String = "", val created: Long = 0L)
 
     fun request(): AuthorizationRequest =
         AuthorizationRequest.builder().setRequestedScopes(listOf(Scope(SCOPE))).build()
@@ -79,25 +79,41 @@ object Drive {
         return c
     }
 
-    /** Toutes les musiques du Drive (hors corbeille). */
-    fun listAudio(tok: String): List<DFile> {
-        val out = mutableListOf<DFile>()
+    private fun listRaw(tok: String, query: String, fieldList: String, each: (JSONObject) -> Unit) {
         var page: String? = null
-        val q = URLEncoder.encode("mimeType contains 'audio/' and trashed = false", "UTF-8")
-        val fields = URLEncoder.encode("nextPageToken,files(id,name,size)", "UTF-8")
+        val q = URLEncoder.encode(query, "UTF-8")
+        val fields = URLEncoder.encode("nextPageToken,files($fieldList)", "UTF-8")
         do {
-            var url = "https://www.googleapis.com/drive/v3/files?q=$q&pageSize=1000&orderBy=name&fields=$fields"
+            var url = "https://www.googleapis.com/drive/v3/files?q=$q&pageSize=1000&fields=$fields"
             if (page != null) url += "&pageToken=" + URLEncoder.encode(page, "UTF-8")
             val c = open(url, tok)
             val body = try { c.inputStream.bufferedReader().use { it.readText() } } finally { c.disconnect() }
             val j = JSONObject(body)
             val files = j.optJSONArray("files") ?: JSONArray()
-            for (i in 0 until files.length()) {
-                val f = files.getJSONObject(i)
-                out.add(DFile(f.getString("id"), f.optString("name"), f.optString("size").toLongOrNull() ?: 0L))
-            }
+            for (i in 0 until files.length()) each(files.getJSONObject(i))
             page = j.optString("nextPageToken").ifEmpty { null }
         } while (page != null)
+    }
+
+    /** Toutes les musiques du Drive (hors corbeille), avec le nom de leur dossier. */
+    fun listAudio(tok: String): List<DFile> {
+        val folders = mutableMapOf<String, String>()
+        listRaw(tok, "mimeType = 'application/vnd.google-apps.folder' and trashed = false", "id,name") {
+            folders[it.getString("id")] = it.optString("name")
+        }
+        val out = mutableListOf<DFile>()
+        listRaw(tok, "mimeType contains 'audio/' and trashed = false", "id,name,size,parents,createdTime") { f ->
+            val parent = f.optJSONArray("parents")?.optString(0) ?: ""
+            val created = try {
+                java.time.Instant.parse(f.optString("createdTime")).toEpochMilli()
+            } catch (e: Exception) { 0L }
+            out.add(
+                DFile(
+                    f.getString("id"), f.optString("name"),
+                    f.optString("size").toLongOrNull() ?: 0L, folders[parent] ?: "", created
+                )
+            )
+        }
         return out
     }
 

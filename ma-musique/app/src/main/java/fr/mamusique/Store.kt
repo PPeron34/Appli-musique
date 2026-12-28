@@ -12,12 +12,16 @@ data class Track(
     val artist: String,
     val dur: Long,
     val imported: Boolean,
-    val drive: Boolean = false
+    val drive: Boolean = false,
+    val album: String = "",
+    val genre: String = "",
+    val added: Long = 0L,
+    val trackNo: Int = 0
 )
 
 data class Playlist(val id: String, var name: String, val tracks: MutableList<String>)
 
-/** Sauvegarde locale : playlists, fichiers importés, morceaux masqués. */
+/** Sauvegarde locale : playlists, fichiers importés, morceaux masqués, infos Drive. */
 class Store(ctx: Context) {
     private val p = ctx.getSharedPreferences("data", Context.MODE_PRIVATE)
 
@@ -45,7 +49,10 @@ class Store(ctx: Context) {
         MutableList(a.length()) { i ->
             val o = a.getJSONObject(i)
             val u = o.getString("uri")
-            Track(u, Uri.parse(u), o.optString("title"), o.optString("artist"), o.optLong("dur"), true)
+            Track(
+                u, Uri.parse(u), o.optString("title"), o.optString("artist"), o.optLong("dur"), true,
+                album = o.optString("album"), genre = o.optString("genre"), added = o.optLong("added")
+            )
         }
     } catch (e: Exception) {
         mutableListOf()
@@ -54,7 +61,10 @@ class Store(ctx: Context) {
     fun saveImports(list: List<Track>) {
         val a = JSONArray()
         list.forEach { t ->
-            a.put(JSONObject().put("uri", t.id).put("title", t.title).put("artist", t.artist).put("dur", t.dur))
+            a.put(
+                JSONObject().put("uri", t.id).put("title", t.title).put("artist", t.artist).put("dur", t.dur)
+                    .put("album", t.album).put("genre", t.genre).put("added", t.added)
+            )
         }
         p.edit().putString("imports", a.toString()).apply()
     }
@@ -67,7 +77,7 @@ class Store(ctx: Context) {
         val a = JSONArray(p.getString("drive", "[]"))
         List(a.length()) { i ->
             val o = a.getJSONObject(i)
-            Drive.DFile(o.getString("id"), o.optString("name"), o.optLong("size"))
+            Drive.DFile(o.getString("id"), o.optString("name"), o.optLong("size"), o.optString("folder"), o.optLong("created"))
         }
     } catch (e: Exception) {
         emptyList()
@@ -75,7 +85,12 @@ class Store(ctx: Context) {
 
     fun saveDrive(list: List<Drive.DFile>) {
         val a = JSONArray()
-        list.forEach { f -> a.put(JSONObject().put("id", f.id).put("name", f.name).put("size", f.size)) }
+        list.forEach { f ->
+            a.put(
+                JSONObject().put("id", f.id).put("name", f.name).put("size", f.size)
+                    .put("folder", f.folder).put("created", f.created)
+            )
+        }
         p.edit().putString("drive", a.toString()).apply()
     }
 
@@ -90,20 +105,20 @@ class Store(ctx: Context) {
         p.edit().putString("durs", JSONObject(m as Map<*, *>).toString()).apply()
     }
 
-    /** Paires (titre, artiste) par morceau : tags lus dans les fichiers, ou corrections à la main. */
-    fun loadPairs(key: String): MutableMap<String, Pair<String, String>> = try {
+    /** Listes de textes par morceau : infos lues dans les fichiers ("meta") ou corrigées à la main ("edits"). */
+    fun loadMeta(key: String): MutableMap<String, List<String>> = try {
         val o = JSONObject(p.getString(key, "{}"))
         o.keys().asSequence().associateWith { k ->
             val a = o.getJSONArray(k)
-            Pair(a.optString(0), a.optString(1))
+            List(a.length()) { a.optString(it) }
         }.toMutableMap()
     } catch (e: Exception) {
         mutableMapOf()
     }
 
-    fun savePairs(key: String, m: Map<String, Pair<String, String>>) {
+    fun saveMeta(key: String, m: Map<String, List<String>>) {
         val o = JSONObject()
-        m.forEach { (k, v) -> o.put(k, JSONArray().put(v.first).put(v.second)) }
+        m.forEach { (k, v) -> o.put(k, JSONArray(v)) }
         p.edit().putString(key, o.toString()).apply()
     }
 
